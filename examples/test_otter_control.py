@@ -24,6 +24,8 @@ otter = Otter(
     ),
     guidance=Guidance(desired_heading=100*DEG2RAD),
     navigation=NavigationTOF(
+        eta=np.array(6*[0]),
+        nu=np.array(6*[0]),
         tof_params={
             "range":50,
             "angles":np.linspace(-15*DEG2RAD, 15*DEG2RAD, 5)
@@ -45,10 +47,7 @@ env = NavEnv(
     obstacles=map_generator.get([(otter.eta[0], otter.eta[1])], min_density=0.3)[0],
     dt=dt,
     current=Current(beta=-30.0*DEG2RAD, v=0.3),
-    render_mode="human",
-    verbose=2,
-    skip_frames=10
 )
 
-sim = Simulator(env)
-sim.run(100)
+sim = Simulator(env, dt=dt, render_mode="human", verbose=2, skip_frames=0)
+sim.run(100, render=True)

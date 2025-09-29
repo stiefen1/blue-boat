@@ -124,3 +124,5 @@ examples/socket_server.py
 
 /ppo_checkpoints
 /ppo_tensorboard
+
+/videos
