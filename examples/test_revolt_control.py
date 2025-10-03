@@ -13,19 +13,23 @@ from python_vehicle_simulator.lib.actuator import AzimuthThruster
 from python_vehicle_simulator.lib.mpc import MPCPathTrackingRevolt
 from python_vehicle_simulator.lib.path import PWLPath
 from python_vehicle_simulator.lib.guidance import PathFollowingGuidance
-from python_vehicle_simulator.lib.diagnosis import GradientDescentDiagnosisRevolt3Actuators, ParticleFilterDiagnosisRevolt3Actuators
+from python_vehicle_simulator.lib.diagnosis import GradientDescentDiagnosisRevolt3Actuators, ParticleFilterDiagnosisRevolt3Actuators, AugmentedEKFDiagnosisRevolt3Actuators
 import numpy as np, matplotlib.pyplot as plt
 import os
 
 dt = 0.2
 horizon = 30
 
+Q_diagnosis = np.eye(9)*1e-5
+Q_diagnosis[6, 6] = 1e-3
+Q_diagnosis[7, 7] = 1e-3
+Q_diagnosis[8, 8] = 1e-3
 vessel = Revolt3DOF(
         params=RevoltParameters3DOF(),
         eta=np.array([0, 0, 0, 0, 0, 0]),
         dt=dt,
         actuators=[
-            AzimuthThruster(xy=(-1.65, -0.15), **vars(RevoltSternThrusterParams()), faults=[{'type': 'loss-of-efficiency', 't0': 50, 'efficiency': 0.0}]),
+            AzimuthThruster(xy=(-1.65, -0.15), **vars(RevoltSternThrusterParams()), faults=[{'type': 'loss-of-efficiency', 't0': 20, 'efficiency': 0.0}]),
             AzimuthThruster(xy=(-1.65, 0.15), **vars(RevoltSternThrusterParams())), # , faults=[{'type': 'loss-of-efficiency', 't0': 20, 'efficiency': 0.5}]),
             AzimuthThruster(xy=(1.15, 0.0), **vars(RevoltBowThrusterParams()))
         ],
@@ -50,15 +54,15 @@ vessel = Revolt3DOF(
         ),
         # navigation=NavigationWithNoise(np.array([0, 0, 0, 0, 0, 0]), np.array([0, 0, 0, 0, 0, 0])),
         navigation=NavigationRevolt3WithEKF(np.array([0, 0, 0, 0, 0, 0]), np.array([0, 0, 0, 0, 0, 0]), dt=dt),
-        diagnosis=ParticleFilterDiagnosisRevolt3Actuators(
-            eta=np.array(6*[0.0]),
-            nu=np.array(6*[0.0]),
-            dt=dt,
-            meas_cov=np.eye(6)*1e-4, # 1e-7 was the best without noise, 1e-8 -> numerical issues
-            process_cov=np.eye(3)*1e-3, # 1e-4 was the best without noise
-            n_particles=100,
-            delta0=np.array([1., 1., 1.]),
-        )
+        # diagnosis=ParticleFilterDiagnosisRevolt3Actuators(
+        #     eta=np.array(6*[0.0]),
+        #     nu=np.array(6*[0.0]),
+        #     dt=dt,
+        #     meas_cov=np.eye(6)*1e-4, # 1e-7 was the best without noise, 1e-8 -> numerical issues
+        #     process_cov=np.eye(3)*1e-3, # 1e-4 was the best without noise
+        #     n_particles=300,
+        #     delta0=np.array([1., 1., 1.]),
+        # ),
         # diagnosis=GradientDescentDiagnosisRevolt3Actuators(
         #     eta=np.array(6*[0.0]),
         #     nu=np.array(6*[0.0]),
@@ -66,6 +70,9 @@ vessel = Revolt3DOF(
         #     delta0=np.array([1., 1., 1.]),
         #     lr=5e2 # best
         # )
+        diagnosis=AugmentedEKFDiagnosisRevolt3Actuators(
+            np.array([0, 0, 0, 0, 0, 0]), np.array([0, 0, 0, 0, 0, 0]), dt
+        )
     )
 
 map_generator = RandomMapGenerator(
@@ -88,7 +95,7 @@ sim = Simulator(
         dt=dt,
         render_mode="human",
         verbose=2,
-        skip_frames=5,
+        skip_frames=1,
         window_size=(20, 20)
     )
 
@@ -96,9 +103,9 @@ print("=== Running Simulation (no rendering) ===")
 # Run simulation without rendering but store data
 # Pass simple control commands to move the vessel forward
 # control_commands = [np.array([0, 100]), np.array([0, 100]), np.array([0, 0])]  # Simple thrust commands
-sim.run(tf=10, render=True, store_data=True)
+sim.run(tf=40, render=True, store_data=True)
 
-sim.save_animation(os.path.join('videos', 'vessel_simulation'), format="gif", fps=15)
+# sim.save_animation(os.path.join('videos', 'vessel_simulation'), format="gif", fps=15)
 
 # After calling plot_gnc_data_multi, add:
 nav_data = sim.simulation_data['gnc_data']['navigation']
@@ -167,5 +174,10 @@ fig9 = sim.plot_gnc_data_multi([
     ])
 # fig5 = sim.plot_gnc_data_multi([
 #     'diagnosis.info.top-k-particles[0]',
+# ])
+# fig10 = sim.plot_gnc_data_multi([
+#     'diagnosis.info.sigma[0]',
+#     'diagnosis.info.sigma[1]',
+#     'diagnosis.info.sigma[2]',
 # ])
 plt.show(block=True)
