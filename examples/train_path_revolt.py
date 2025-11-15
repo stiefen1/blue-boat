@@ -7,6 +7,12 @@ from python_vehicle_simulator.lib.actuator import AzimuthThruster
 from python_vehicle_simulator.lib.weather import Wind, Current
 from python_vehicle_simulator.utils.unit_conversion import DEG2RAD
 
+
+# Potential Improvements:
+### Increase max step number
+### Increase step size between target waypoints to have a better view of future desired states.
+
+
 # --- Create your environment ---
 dt = 0.2
 revolt = Revolt3DOF(
@@ -34,6 +40,8 @@ env = GymPathTrackingReVoltEnv(
     desired_speed_range=(0.5, 1),
     horizon=10,
     render_mode=None,
+    max_steps=500,
+    dp=1
 )
 
 # --- Wrap with Gymnasium compatibility if needed ---
@@ -43,7 +51,7 @@ env = gym.wrappers.FlattenObservation(env)  # Optional, if using Dict obs
 checkpoint_callback = CheckpointCallback(
     save_freq=100_000,
     save_path="./ppo_checkpoints/",
-    name_prefix="ppo_path_please_move_revolt"
+    name_prefix="ppo_path_large_dp_and_max_steps_revolt"
 )
 
 # --- Train with Stable Baselines3 and checkpointing ---

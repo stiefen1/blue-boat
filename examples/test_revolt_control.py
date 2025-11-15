@@ -41,13 +41,14 @@ vessel = Revolt3DOF(
             gamma=0.99
         ),
         guidance=PathFollowingGuidance(
-            path=PWLPath([
-                (0., 0.),
-                (20, 10.),
-                (40., 15.),
-                (60., 30.),
-                (80., 40.)
-            ]),
+            path=PWLPath.sample(100, max_turn_deg=5, seg_len_range=(1, 3)),
+            # path=PWLPath([
+            #     (0., 0.),
+            #     (20, 10.),
+            #     (40., 15.),
+            #     (60., 30.),
+            #     (80., 40.)
+            # ]),
             horizon=horizon,
             dt=dt,
             desired_speed=0.5
@@ -63,16 +64,16 @@ vessel = Revolt3DOF(
         #     n_particles=300,
         #     delta0=np.array([1., 1., 1.]),
         # ),
-        # diagnosis=GradientDescentDiagnosisRevolt3Actuators(
-        #     eta=np.array(6*[0.0]),
-        #     nu=np.array(6*[0.0]),
-        #     dt=dt,
-        #     delta0=np.array([1., 1., 1.]),
-        #     lr=5e2 # best
-        # )
-        diagnosis=AugmentedEKFDiagnosisRevolt3Actuators(
-            np.array([0, 0, 0, 0, 0, 0]), np.array([0, 0, 0, 0, 0, 0]), dt
+        diagnosis=GradientDescentDiagnosisRevolt3Actuators(
+            eta=np.array(6*[0.0]),
+            nu=np.array(6*[0.0]),
+            dt=dt,
+            delta0=np.array([1., 1., 1.]),
+            lr=1e2# 5e2 # best
         )
+        # diagnosis=AugmentedEKFDiagnosisRevolt3Actuators(
+        #     np.array([0, 0, 0, 0, 0, 0]), np.array([0, 0, 0, 0, 0, 0]), dt
+        # )
     )
 
 map_generator = RandomMapGenerator(
@@ -158,7 +159,7 @@ fig7 = sim.plot_gnc_data_multi([
 fig8 = sim.plot_gnc_data_multi([
     'control.info.current_cost.huber', 
     'control.info.current_cost.heading',
-    'control.info.current_cost.singularity',
+    'control.info.current_cost.detectability',
     'control.info.current_cost.speed',
     'control.info.current_cost.speed',
     'control.info.current_cost.force'

@@ -1,3 +1,10 @@
+import matplotlib
+matplotlib.use('Qt5Agg')
+import matplotlib.pyplot as plt
+# Force matplotlib to initialize before any other GUI libraries
+plt.figure()
+plt.close()
+
 from stable_baselines3 import PPO
 import gymnasium as gym
 from python_vehicle_simulator.gym.path_tracking_revolt_env import GymPathTrackingReVoltEnv
@@ -6,7 +13,7 @@ from python_vehicle_simulator.lib.actuator import AzimuthThruster
 from python_vehicle_simulator.lib.weather import Wind, Current
 from python_vehicle_simulator.utils.unit_conversion import DEG2RAD
 from python_vehicle_simulator.lib.navigation import NavigationTOF
-import numpy as np
+import numpy as np, os
 
 # --- Create your environment (must match training setup) ---
 dt = 0.2
@@ -34,14 +41,16 @@ env = GymPathTrackingReVoltEnv(
     },
     desired_speed_range=(0.5, 1),
     horizon=10,
-    render_mode="human"
+    render_mode="human",
+    dp=1,
+    max_steps=500
 )
 
 env = gym.wrappers.FlattenObservation(env)
 
 
 # --- Load the trained PPO model ---
-model = PPO.load("ppo_checkpoints\\ppo_path_please_move_revolt_1200000_steps", env=env)
+model = PPO.load(os.path.join("ppo_checkpoints", "ppo_path_large_dp_and_max_steps_revolt_600000_steps"), env=env, device='cpu')
 
 # MAYBE CONSIDER RANDOMIZE INITIAL SPEED FOR BETTER EXPLORATION
 

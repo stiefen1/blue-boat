@@ -126,3 +126,8 @@ examples/socket_server.py
 /ppo_tensorboard
 
 /videos
+
+/c_generated_code_ocp
+/c_generated_code_ocp_3dof
+/examples/c_generated_code_ocp
+/examples/c_generated_code_ocp_3dof

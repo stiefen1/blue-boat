@@ -1,0 +1,238 @@
+from python_vehicle_simulator.lib.simulator import Simulator
+from python_vehicle_simulator.lib.env import NavEnv
+from python_vehicle_simulator.vehicles.otter import Otter3DOF, OtterParameters3DOF, OtterThrusterParameters
+from python_vehicle_simulator.states.states import Eta
+from python_vehicle_simulator.lib.control import HeadingAutopilotTwoThrusters
+from python_vehicle_simulator.lib.guidance import Guidance
+from python_vehicle_simulator.lib.navigation import NavigationTOF
+from python_vehicle_simulator.lib.actuator import Thruster
+from python_vehicle_simulator.lib.weather import Wind, Current
+from python_vehicle_simulator.utils.unit_conversion import DEG2RAD
+from python_vehicle_simulator.lib.map import RandomMapGenerator
+from python_vehicle_simulator.lib.path import PWLPath
+from setup_path_tracking_ocp import setup_ocp_3dof
+from acados_template import AcadosOcpSolver
+import numpy as np, matplotlib.pyplot as plt
+
+dt = 0.1
+N_horizon = 20
+Tf = dt*N_horizon
+Tsim = 100 # sec
+
+path = PWLPath([ # North-East
+    (0, 0),
+    (20, 20),
+    (40, 20),
+    (60, 0),
+    (40, -20),
+    (20, -20)
+])
+
+desired_speed = 2.0  # m/s (reduced for stability during tuning)
+
+# Create 3DOF Otter with thrusters
+thruster_params = OtterThrusterParameters(T_n=dt)
+otter_3dof = Otter3DOF(
+    OtterParameters3DOF(),
+    dt,
+    actuators=[Thruster(xy=(0, 0.395), **vars(thruster_params)), Thruster(xy=(0, -0.395), **vars(thruster_params))],
+    nu=(0, 0, 0),  # 3DOF initial velocity [u, v, r]
+    eta=(0, 0, 0)  # 3DOF initial position [n, e, psi]
+)
+
+# Create environment with 3DOF vessel
+env = NavEnv(
+    own_vessel=otter_3dof,
+    target_vessels=[],
+    obstacles=[],
+    dt=dt,
+    current=Current(beta=-30.0*DEG2RAD, v=0.0),
+)
+
+
+# Plot path and some target points
+ax = path.plot()
+xypsi = np.array(path.get_target_wpts_from(20, 10, desired_speed*dt, N_horizon))
+ax.scatter(xypsi[:, 1], xypsi[:, 0], c='red')
+ax.set_title(f"Desired Path")
+ax.set_aspect('equal')
+plt.show()
+
+
+print("Using 3DOF Otter model (EXTERNAL cost, tuning phase)")
+
+# Setup 3DOF OCP
+ocp = setup_ocp_3dof(N_horizon, Tf)
+ocp_solver = AcadosOcpSolver(ocp)
+
+nx = ocp_solver.acados_ocp.dims.nx  # Should be 6 for 3DOF
+nu = ocp_solver.acados_ocp.dims.nu  # Should be 2 for thrusters
+
+print("nx (states): ", nx)
+print("nu (controls): ", nu)
+
+# Simulation arrays
+Nsim = int(Tsim // dt) 
+simX = np.zeros((Nsim+1, nx))
+simX_solver = np.zeros((Nsim+1, nx))
+simU = np.zeros((Nsim, nu))
+
+# Initial conditions - 3DOF state: [n, e, psi, u, v, r]
+initial_eta_3dof = otter_3dof.get_eta_3dof()  # [n, e, psi]
+initial_nu_3dof = otter_3dof.get_nu_3dof()    # [u, v, r]
+simX[0, :] = np.concatenate([initial_eta_3dof, initial_nu_3dof])
+simX_solver[0, :] = simX[0, :]
+
+print(f"Initial state: {simX[0, :]}")
+
+# Initialize solver with a reasonable trajectory guess
+print("Initializing solver with non-zero trajectory...")
+target_pos = np.array([5, 5, 0])  # target position
+target_vel = np.array([desired_speed, 0, 0])  # target velocity
+
+for k in range(N_horizon):
+    # Linear trajectory from current to target position
+    alpha = k / max(1, N_horizon - 1)
+    
+    # Interpolated state
+    x_init = np.zeros(6)
+    x_init[0:3] = alpha * target_pos  # position
+    x_init[3:6] = alpha * target_vel  # velocity
+    
+    # Small positive control to encourage movement
+    u_init = np.array([12.0, 8.0])  # differential thruster to seed yaw change
+    
+    ocp_solver.set(k, "x", x_init)
+    ocp_solver.set(k, "u", u_init)
+
+# Set terminal state
+ocp_solver.set(N_horizon, "x", np.concatenate([target_pos, target_vel]))
+
+t = np.zeros((Nsim))
+
+# closed loop simulation
+i = 0
+trunc = False
+term = False
+cum_reward = 0.0
+print("Start closed-loop simulation")
+
+def wrap_angle(a: float) -> float:
+    return (a + np.pi) % (2*np.pi) - np.pi
+
+while i < Nsim:
+
+    # Check for numerical stability before solving
+    current_state = simX[i, :]
+    if np.any(np.isnan(current_state)) or np.any(np.isinf(current_state)) or np.any(np.abs(current_state) > 1e6):
+        print(f"Step {i}: Numerical instability detected, stopping simulation")
+        print(f"Current state: {current_state}")
+        break
+
+    target_wpts = path.get_target_wpts_from(current_state[0], current_state[1], desired_speed*dt, N_horizon+2)
+
+    # Build and set parameter vector pdes for each stage (pdes = [nd, ed, psid, u_des, v_des, r_des])
+    for j in range(N_horizon):
+        nd, ed, psid = target_wpts[j+1]
+        psid = wrap_angle(psid)
+        if j == 0 and i % 5 == 0:
+            print(f"desired heading: {psid:.2f} | actual heading: {wrap_angle(current_state[2]):.2f}")
+        u_des, v_des, r_des = desired_speed, 0.0, 0.0
+        pdes_stage = np.array([nd, ed, psid, u_des, v_des, r_des], dtype=float)
+        ocp_solver.set(j, "p", pdes_stage)
+        
+    # Terminal parameters
+    ndT, edT, psiT = target_wpts[N_horizon+1]
+    pdes_terminal = np.array([ndT, edT, wrap_angle(psiT), desired_speed, 0.0, 0.0], dtype=float)
+    ocp_solver.set(N_horizon, "p", pdes_terminal)
+    
+    # solve ocp and get next control input
+    control_output = ocp_solver.solve_for_x0(x0_bar = current_state, fail_on_nonzero_status=False, print_stats_on_failure=False)
+    # Retrieve stage cost for diagnosis (total NLP cost)
+    try:
+        cost_val = ocp_solver.get_cost()
+    except Exception:
+        cost_val = np.nan
+    
+    # Clamp control outputs to safe bounds
+    simU[i,:] = control_output
+    
+    # Diagnostic output
+    north, east, yaw = simX[i, 0], simX[i, 1], wrap_angle(simX[i, 2])
+    u_vel, v_vel, r_vel = simX[i, 3], simX[i, 4], simX[i, 5]
+    n1, n2 = simU[i, 0], simU[i, 1]
+    
+    if i % 5 == 0:  # Print every 5 steps
+        desired_heading = wrap_angle(target_wpts[1][2])
+        print(f"Step {i:3d}: pos=({north:5.2f},{east:5.2f}) yaw={yaw:5.2f} vel=({u_vel:4.2f},{v_vel:4.2f},{r_vel:4.2f}) thrusters=({n1:6.1f},{n2:6.1f}) | desired heading: {desired_heading:5.2f} | cost: {cost_val:8.3f}")
+    
+    # Apply control to 3DOF vessel
+    # The control commands will be applied through the environment step function
+    # No need to manually convert thruster commands here
+    
+    # Simulate system dynamics
+    observation, reward, term, trunc, info, done = env.step(control_commands=simU[i, :])
+
+    
+    # Render visualization (skip if unstable)
+    try:
+        env.render(mode="human")
+    except (ValueError, RuntimeWarning) as e:
+        print(f"Step {i}: Rendering failed due to numerical issues: {e}")
+        break
+    
+
+    # Update state for next iteration
+    current_eta_3dof = otter_3dof.get_eta_3dof()
+    current_nu_3dof = otter_3dof.get_nu_3dof()
+    simX[i+1, :] = np.concatenate([current_eta_3dof, current_nu_3dof])
+    
+    # Get solver prediction for comparison
+    simX_solver[i+1, :] = ocp_solver.get(1, "x")
+
+    # Warm start next iteration: shift predicted trajectory & controls
+    for k in range(N_horizon):
+        x_guess = ocp_solver.get(min(k+1, N_horizon), "x")
+        ocp_solver.set(k, "x", x_guess)
+        if k < N_horizon-1:
+            u_guess = ocp_solver.get(k+1, "u")
+            ocp_solver.set(k, "u", u_guess)
+    
+    cum_reward += reward
+    
+    i += 1
+
+    if term:
+        print(f"Terminated at step {i}")
+        break
+    if trunc:
+        print(f"Truncated at step {i}")
+        break
+
+env = None
+
+print(f"Simulation completed. Total reward: {cum_reward:.2f}")
+
+# Plot results
+_, ax = plt.subplots()
+ax.plot(simU[:i, 0], label='Thruster 1 (Left)')
+ax.plot(simU[:i, 1], label='Thruster 2 (Right)')
+ax.set_title('3DOF Control Inputs')
+ax.set_xlabel('Time Steps')
+ax.set_ylabel('Propeller Speed (RPM)')
+ax.legend()
+ax.grid(True)
+plt.show(block=False)
+
+_, ax = plt.subplots()
+ax.plot(simX[:i+1, 1], simX[:i+1, 0], 'b-', label='Actual trajectory', linewidth=2)
+ax.plot(simX_solver[:i+1, 1], simX_solver[:i+1, 0], 'r--', label='Solver trajectory', linewidth=2)
+ax.plot([0], [0], 'go', markersize=8, label='Start')
+path.plot(ax=ax, label='Target')
+ax.set_title('3DOF Vehicle Trajectory')
+ax.set_xlabel('East Position (m)')
+ax.set_ylabel('North Position (m)')
+ax.legend()
+ax.grid(True)
+ax.axis('equal')
+plt.show(block=True)  # This will block until you close the window
