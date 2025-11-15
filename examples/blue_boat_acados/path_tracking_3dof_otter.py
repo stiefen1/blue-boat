@@ -9,15 +9,17 @@ from python_vehicle_simulator.lib.actuator import Thruster
 from python_vehicle_simulator.lib.weather import Wind, Current
 from python_vehicle_simulator.utils.unit_conversion import DEG2RAD
 from python_vehicle_simulator.lib.map import RandomMapGenerator
+from python_vehicle_simulator.lib.diagnosis import GradientDescentDiagnosisRevolt3Actuators
+from fault_diagnosis_blueboat import DiagnosisOfBlueBoat3Dofs
 from python_vehicle_simulator.lib.path import PWLPath
 from setup_path_tracking_ocp import setup_ocp_3dof
 from acados_template import AcadosOcpSolver
 import numpy as np, matplotlib.pyplot as plt
 
 dt = 0.1
-N_horizon = 20
+N_horizon = 30
 Tf = dt*N_horizon
-Tsim = 100 # sec
+Tsim = 150 # sec
 
 path = PWLPath([ # North-East
     (0, 0),
@@ -28,16 +30,20 @@ path = PWLPath([ # North-East
     (20, -20)
 ])
 
-desired_speed = 2.0  # m/s (reduced for stability during tuning)
+desired_speed = 1.0  # m/s (reduced for stability during tuning)
 
 # Create 3DOF Otter with thrusters
-thruster_params = OtterThrusterParameters(T_n=dt)
+thruster_params = OtterThrusterParameters(T_n=dt*10)
 otter_3dof = Otter3DOF(
     OtterParameters3DOF(),
     dt,
-    actuators=[Thruster(xy=(0, 0.395), **vars(thruster_params)), Thruster(xy=(0, -0.395), **vars(thruster_params))],
+    actuators=[
+        Thruster(xy=(0, 0.395), **vars(thruster_params), faults=[{'type': 'loss-of-efficiency', 't0': 5, 'efficiency': 0.8}]),
+        Thruster(xy=(0, -0.395), **vars(thruster_params), faults=[{'type': 'loss-of-efficiency', 't0': 10, 'efficiency': 0.5}])
+    ],
     nu=(0, 0, 0),  # 3DOF initial velocity [u, v, r]
-    eta=(0, 0, 0)  # 3DOF initial position [n, e, psi]
+    eta=(0, 0, 0),  # 3DOF initial position [n, e, psi]
+    diagnosis=DiagnosisOfBlueBoat3Dofs(np.array(6*[0.0]), np.array(6*[0.0]), dt)
 )
 
 # Create environment with 3DOF vessel
@@ -76,11 +82,12 @@ Nsim = int(Tsim // dt)
 simX = np.zeros((Nsim+1, nx))
 simX_solver = np.zeros((Nsim+1, nx))
 simU = np.zeros((Nsim, nu))
+simD = np.zeros((Nsim+1, 2)) # Diagnostic
 
 # Initial conditions - 3DOF state: [n, e, psi, u, v, r]
 initial_eta_3dof = otter_3dof.get_eta_3dof()  # [n, e, psi]
 initial_nu_3dof = otter_3dof.get_nu_3dof()    # [u, v, r]
-simX[0, :] = np.concatenate([initial_eta_3dof, initial_nu_3dof])
+simX[0, :] = np.concatenate([initial_eta_3dof, initial_nu_3dof, np.array([0, 0])])
 simX_solver[0, :] = simX[0, :]
 
 print(f"Initial state: {simX[0, :]}")
@@ -90,23 +97,25 @@ print("Initializing solver with non-zero trajectory...")
 target_pos = np.array([5, 5, 0])  # target position
 target_vel = np.array([desired_speed, 0, 0])  # target velocity
 
+diagnosis = {'delta': [1, 1]}
 for k in range(N_horizon):
     # Linear trajectory from current to target position
     alpha = k / max(1, N_horizon - 1)
     
     # Interpolated state
-    x_init = np.zeros(6)
+    x_init = np.zeros(ocp.dims.nx)
     x_init[0:3] = alpha * target_pos  # position
     x_init[3:6] = alpha * target_vel  # velocity
     
     # Small positive control to encourage movement
     u_init = np.array([12.0, 8.0])  # differential thruster to seed yaw change
+    x_init[6:8] = u_init
     
     ocp_solver.set(k, "x", x_init)
     ocp_solver.set(k, "u", u_init)
 
 # Set terminal state
-ocp_solver.set(N_horizon, "x", np.concatenate([target_pos, target_vel]))
+ocp_solver.set(N_horizon, "x", np.concatenate([target_pos, target_vel, u_init]))
 
 t = np.zeros((Nsim))
 
@@ -131,19 +140,22 @@ while i < Nsim:
 
     target_wpts = path.get_target_wpts_from(current_state[0], current_state[1], desired_speed*dt, N_horizon+2)
 
-    # Build and set parameter vector pdes for each stage (pdes = [nd, ed, psid, u_des, v_des, r_des])
+    # Build and set parameter vector pdes for each stage
+    # pdes = [nd, ed, psid, u_des, v_des, r_des, efficiency1, efficiency2]
+    eff1 = diagnosis['delta'][0] # 1.0
+    eff2 = diagnosis['delta'][1] # 1.0
     for j in range(N_horizon):
         nd, ed, psid = target_wpts[j+1]
         psid = wrap_angle(psid)
         if j == 0 and i % 5 == 0:
             print(f"desired heading: {psid:.2f} | actual heading: {wrap_angle(current_state[2]):.2f}")
         u_des, v_des, r_des = desired_speed, 0.0, 0.0
-        pdes_stage = np.array([nd, ed, psid, u_des, v_des, r_des], dtype=float)
+        pdes_stage = np.array([nd, ed, psid, u_des, v_des, r_des, eff1, eff2], dtype=float)
         ocp_solver.set(j, "p", pdes_stage)
         
     # Terminal parameters
     ndT, edT, psiT = target_wpts[N_horizon+1]
-    pdes_terminal = np.array([ndT, edT, wrap_angle(psiT), desired_speed, 0.0, 0.0], dtype=float)
+    pdes_terminal = np.array([ndT, edT, wrap_angle(psiT), desired_speed, 0.0, 0.0, eff1, eff2], dtype=float)
     ocp_solver.set(N_horizon, "p", pdes_terminal)
     
     # solve ocp and get next control input
@@ -172,7 +184,8 @@ while i < Nsim:
     
     # Simulate system dynamics
     observation, reward, term, trunc, info, done = env.step(control_commands=simU[i, :])
-
+    diagnosis, diagnosis_info = otter_3dof.diagnosis(otter_3dof.eta.to_numpy(), otter_3dof.nu.to_numpy(), u_actual=[actuator.info for actuator in otter_3dof.actuators])
+    simD[i,:] = diagnosis['delta']
     
     # Render visualization (skip if unstable)
     try:
@@ -185,7 +198,8 @@ while i < Nsim:
     # Update state for next iteration
     current_eta_3dof = otter_3dof.get_eta_3dof()
     current_nu_3dof = otter_3dof.get_nu_3dof()
-    simX[i+1, :] = np.concatenate([current_eta_3dof, current_nu_3dof])
+    current_thruster_speed = otter_3dof.get_thruster_actual_speeds()
+    simX[i+1, :] = np.concatenate([current_eta_3dof, current_nu_3dof, current_thruster_speed])
     
     # Get solver prediction for comparison
     simX_solver[i+1, :] = ocp_solver.get(1, "x")
@@ -220,6 +234,16 @@ ax.plot(simU[:i, 1], label='Thruster 2 (Right)')
 ax.set_title('3DOF Control Inputs')
 ax.set_xlabel('Time Steps')
 ax.set_ylabel('Propeller Speed (RPM)')
+ax.legend()
+ax.grid(True)
+plt.show(block=False)
+
+_, ax = plt.subplots()
+ax.plot(simD[:i, 0], label='Thruster 1 (Left)')
+ax.plot(simD[:i, 1], label='Thruster 2 (Right)')
+ax.set_title('Fault Diagnosis')
+ax.set_xlabel('Time Steps')
+ax.set_ylabel('Efficiency [-]')
 ax.legend()
 ax.grid(True)
 plt.show(block=False)

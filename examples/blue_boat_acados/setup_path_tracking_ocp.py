@@ -55,27 +55,14 @@ def lagrange_3dof(xk:ca.SX, uk:ca.SX, pk_des:np.ndarray, nu_des:np.ndarray, para
     cost_pos = pos_err.T @ Q_pos @ pos_err
     cost_heading = w_heading * ang_err**2
     cost_vel = vel_err.T @ Q_vel @ vel_err
-    cost_thr = uk.T @ Rt @ uk
+    # cost_thr = uk.T @ Rt @ uk
+    cost_thr = xk[6:8].T @ Rt @ xk[6:8] + uk.T @ Rt @ uk
     return 0.5 * (cost_pos + cost_heading + cost_vel + cost_thr)
 
 def mayer_3dof(xf:ca.SX, pk_des:np.ndarray, nu_des:np.ndarray, param_manager: AcadosParameterManager) -> Any:
     """Terminal cost: quadratic penalty on full state deviation."""
     xdes = ca.vertcat(pk_des[0:3], nu_des)
-    return 0.5 * (xf - xdes).T @ param_manager.get("Q_terminal") @ (xf - xdes)
-
-def quad_cost_3dof(xk:Any, pk_des: np.ndarray, param_manager: AcadosParameterManager) -> Any:
-    """(Deprecated) Position cost kept for reference; superseded by sum-of-squares form."""
-    ne_des = ca.vertcat(pk_des[0], pk_des[1])
-    return (xk[0:2]-ne_des).T @ param_manager.get("Q_pos") @ (xk[0:2]-ne_des)
-
-def heading_cost_3dof(xk:Any, pk_des:np.ndarray) -> Any:
-    """(Deprecated) Non-convex heading cost; replaced by wrapped quadratic in lagrange_3dof."""
-    return 0.5 * (1 - ca.cos(xk[2] - pk_des[2]))
-
-def speed_cost_3dof(xk:Any, nu_des:np.ndarray, param_manager: AcadosParameterManager) -> Any:
-    """Velocity deviation quadratic cost (used in legacy formulation)."""
-    return (xk[3:6]-nu_des).T @ param_manager.get("Q") @ (xk[3:6]-nu_des)
-
+    return 0.5 * (xf[0:6] - xdes).T @ param_manager.get("Q_terminal") @ (xf[0:6] - xdes)
 
 
 def create_otter_params_3dof() -> list[AcadosParameter]:
@@ -85,20 +72,22 @@ def create_otter_params_3dof() -> list[AcadosParameter]:
     actuators_params = OtterThrusterParameters()
     return [
     # Velocity weights: increase yaw rate penalty to tame overshoot
-    AcadosParameter("Q", default=np.diag([1.0, 1.0, 50.0]), interface="fix"),
+    AcadosParameter("Q", default=np.diag([1.0, 1.0, 5e2]), interface="fix"), # 2e2
         AcadosParameter("Q_pos", default=np.diag([50.0, 50.0]), interface="fix"),
         AcadosParameter("Q_terminal", default=np.diag([80.0, 80.0, 20.0, 5.0, 5.0, 5.0]), interface="fix"),
     # Control effort weights: raise to discourage saturated thrusters
-    AcadosParameter("Rt", default=np.diag([1e-2, 1e-2]), interface="fix"),
+    AcadosParameter("Rt", default=np.diag([1e-3, 1e-3]), interface="fix"), # 1e-3
     # Scalar heading weight for wrapped quadratic term (choose moderate value)
     # Heading weight reduced to mitigate aggressive yaw acceleration
-    AcadosParameter("heading_weight", default=np.array([1e1]), interface="fix"),
-        AcadosParameter("lbx_3dof", default=np.array([-1e3, -1e3, -2*np.pi, -2.0, -1.0, -np.pi]), interface="fix"),
-        AcadosParameter("ubx_3dof", default=np.array([1e3, 1e3, 2*np.pi, 2.0, 1.0, np.pi]), interface="fix"),
+    AcadosParameter("heading_weight", default=np.array([5]), interface="fix"), # 1e1
+        AcadosParameter("lbx_3dof", default=np.array([-1e3, -1e3, -2*np.pi, -2.0, -1.0, -np.pi, actuators_params.n_min, actuators_params.n_min]), interface="fix"),
+        AcadosParameter("ubx_3dof", default=np.array([1e3, 1e3, 2*np.pi, 2.0, 1.0, np.pi, actuators_params.n_max, actuators_params.n_max]), interface="fix"),
     # Narrower symmetric control bounds to avoid large thrust spikes
     AcadosParameter("lbu", default=np.array([actuators_params.n_min, actuators_params.n_min]), interface="fix"),
     AcadosParameter("ubu", default=np.array([actuators_params.n_max, actuators_params.n_max]), interface="fix"),
-        AcadosParameter("pdes", default=np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0]), interface="non-learnable"),
+    # Stage-varying references & parameters packed into one vector:
+    # [nd, ed, psid, u_des, v_des, r_des, efficiency1, efficiency2]
+    AcadosParameter("pdes", default=np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0]), interface="non-learnable"),
     ]
 
 
@@ -106,15 +95,15 @@ def create_otter_params_3dof() -> list[AcadosParameter]:
 
 
 
-def define_f_expl_expr_3dofs(x: ca.SX, u: ca.SX, param_manager: AcadosParameterManager) -> ca.SX:
+def define_f_expl_expr_3dofs(x: ca.SX, u: ca.SX, dt: float, param_manager: AcadosParameterManager) -> ca.SX:
     """
     3DOF Otter dynamics for Acados OCP
     State: x = [n, e, psi, u, v, r] (3DOF position + 3DOF velocity)
     Control: u = [n1, n2] (propeller speeds)
     """
     # Control inputs
-    n1 = u[0]  # Left propeller speed
-    n2 = u[1]  # Right propeller speed
+    n1_des = u[0]  # Desired left propeller speed
+    n2_des = u[1]  # Desired right propeller speed
     
     # Import 3DOF parameters
     from python_vehicle_simulator.vehicles.otter import OtterParameters3DOF, OtterThrusterParameters
@@ -130,13 +119,21 @@ def define_f_expl_expr_3dofs(x: ca.SX, u: ca.SX, param_manager: AcadosParameterM
     u = x[3]    # Surge velocity
     v = x[4]    # Sway velocity
     r = x[5]    # Yaw rate
+
+    n1 = x[6]   # Actual propeller's speed
+    n2 = x[7]
     
-    # Thruster dynamics (same as 6DOF version)
+    # Retrieve stage parameters (includes thruster efficiencies at indices 6 and 7)
+    pdes = param_manager.get("pdes")  # [nd, ed, psid, u_d, v_d, r_d, eff1, eff2]
+    eff1 = pdes[6]
+    eff2 = pdes[7]
+
+    # Thruster dynamics (same as 6DOF version) with efficiency scaling
     k1 = ca.if_else(n1 > 0, thruster_params.k_pos, -thruster_params.k_neg)
     k2 = ca.if_else(n2 > 0, thruster_params.k_pos, -thruster_params.k_neg)
     
-    thrust1 = k1 * n1**2
-    thrust2 = k2 * n2**2
+    thrust1 = k1 * n1**2 * eff1
+    thrust2 = k2 * n2**2 * eff2
     
     # Thruster force allocation (3DOF: [X, Y, N])
     # Both thrusters at y = ±0.395m, producing surge force and yaw moment
@@ -170,9 +167,12 @@ def define_f_expl_expr_3dofs(x: ca.SX, u: ca.SX, param_manager: AcadosParameterM
     
     # 3DOF kinematics: eta_dot = R(psi) * nu (reuse existing R_casadi function)
     eta_dot = R_casadi(psi) @ ca.vertcat(u, v, r)
+
+    n1_dot = n1 + (n1_des - n1) * dt / thruster_params.T_n
+    n2_dot = n2 + (n2_des - n2) * dt / thruster_params.T_n
     
     # Complete state derivative: [eta_dot, nu_dot]
-    f_expl = ca.vertcat(eta_dot, nu_dot)
+    f_expl = ca.vertcat(eta_dot, nu_dot, n1_dot, n2_dot)
     
     return f_expl
 
@@ -191,8 +191,8 @@ def setup_ocp_3dof(N_horizon: int, Tf: float) -> AcadosOcp:
     # set model
     ocp.model.name = "blue_boat_3dof"
 
-    ocp.dims.nx = 6  # 3DOF state: [n, e, psi, u, v, r]
-    ocp.dims.nu = 2  # 2 thrusters: [n1, n2]
+    ocp.dims.nx = 8  # 3DOF state: [n, e, psi, u, v, r, n1, n2]
+    ocp.dims.nu = 2  # 2 thrusters: [n1_des, n2_des]
 
     x = ca.SX.sym("x", ocp.dims.nx)
     u = ca.SX.sym("u", ocp.dims.nu)
@@ -204,13 +204,17 @@ def setup_ocp_3dof(N_horizon: int, Tf: float) -> AcadosOcp:
     param_manager.assign_to_ocp(ocp)
     
     # Use 3DOF dynamics
-    f_expl = define_f_expl_expr_3dofs(x, u, param_manager)
+    f_expl = define_f_expl_expr_3dofs(x, u, dt, param_manager)
+
+    # Expose stage-varying parameters to the integrator (and acados model)
+    pdes_sym = param_manager.get("pdes")
+    ocp.model.p = pdes_sym
 
     ocp.model.disc_dyn_expr = integrate_erk4(
         f_expl=f_expl,
         x=x,
         u=u,
-        p=[],  # no additional parameters for integrator
+        p=pdes_sym,
         dt=Tf/N_horizon,
     )
 
@@ -235,7 +239,7 @@ def setup_ocp_3dof(N_horizon: int, Tf: float) -> AcadosOcp:
 
     # ============== set constraints ================
     # Initial conditions
-    ocp.constraints.x0 = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    ocp.constraints.x0 = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
 
     # Control constraints
     ocp.constraints.lbu = param_manager.get("lbu")
@@ -245,7 +249,7 @@ def setup_ocp_3dof(N_horizon: int, Tf: float) -> AcadosOcp:
     # State constraints
     ocp.constraints.lbx = param_manager.get("lbx_3dof")
     ocp.constraints.ubx = param_manager.get("ubx_3dof")
-    ocp.constraints.idxbx = np.array([0, 1, 2, 3, 4, 5])
+    ocp.constraints.idxbx = np.array([0, 1, 2, 3, 4, 5, 6, 7])
 
     # ============== set ocp options ================
     ocp.solver_options.N_horizon = N_horizon
