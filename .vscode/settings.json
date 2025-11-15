@@ -1,0 +1,6 @@
+{
+    "python.analysis.extraPaths": [
+        "/home/stephen-monnet/Workplace/leap-c",
+        "/home/stephen-monnet/Workplace/leap-c/external/acados/interfaces/acados_template"
+    ]
+}
