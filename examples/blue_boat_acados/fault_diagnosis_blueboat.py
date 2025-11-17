@@ -10,7 +10,7 @@ class DiagnosisOfBlueBoat3Dofs(IDiagnosis):
             nu: np.ndarray,
             dt: float,
             *args,
-            lr: float = 50, # 50
+            lr: float = 30, # 50
             efficiency: np.ndarray = np.ones((2,)),
             **kwargs
     ):

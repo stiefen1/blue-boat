@@ -22,7 +22,8 @@ R_OTTER = np.diag([5e-3, 5e-3, 0.1*np.pi/180, 5e-2, 5e-2, 5e-2, 1, 1])
 dt = 0.1
 N_horizon = 30
 Tf = dt*N_horizon
-Tsim = 100 # sec
+Tsim = 400 # sec
+
 
 path = PWLPath([ # North-East
     (0, 0),
@@ -33,7 +34,43 @@ path = PWLPath([ # North-East
     (20, -20)
 ])
 
-desired_speed = 1.0  # m/s (reduced for stability during tuning)
+# Sinusoïd
+north_max = 50
+n_pts = 100
+amp = 20
+n_sinus = 1
+north = np.linspace(0, north_max, n_pts)
+east = amp * np.sin(n_sinus * 2 * np.pi * north / north_max)
+path_sinusoid = PWLPath(
+    np.concatenate([north[:, None], east[:, None]], axis=1).tolist()
+) # FAULT AT t=100s
+
+# Line
+path_line = PWLPath([
+    (0, 0),
+    (100, 0)
+]) # FAULT AT T=50
+
+path_zigzag = PWLPath([
+    (0, 0),
+    (10, 10),
+    (30, -10),
+    (50, 10),
+    (70, -10),
+    (90, 10),
+    (100, 0)
+]) # FAULT AT T=50
+
+
+FAULT_DIAGNOSIS = True
+EKF = False
+FAULT = True
+filename = 'small_sinus_2_m_per_s.npz'
+path = path_sinusoid 
+
+desired_speed = 2.0  # m/s (reduced for stability during tuning)
+
+
 
 # Create 3DOF Otter with thrusters
 thruster_params = OtterThrusterParameters(T_n=dt*10) # YOU ALSO HAVE TO CHANGE IT IN KALMAN FILTER IF YOU MODIFY IT HERE
@@ -41,8 +78,8 @@ otter_3dof = Otter3DOF(
     OtterParameters3DOF(),
     dt,
     actuators=[
-        Thruster(xy=(0, 0.395), **vars(thruster_params), faults=[{'type': 'loss-of-efficiency', 't0': 50, 'efficiency': 1.0}]),
-        Thruster(xy=(0, -0.395), **vars(thruster_params), faults=[{'type': 'loss-of-efficiency', 't0': 10, 'efficiency': 0.5}])
+        Thruster(xy=(0, 0.395), **vars(thruster_params), faults=[{'type': 'loss-of-efficiency', 't0': 30, 'efficiency': 0.5}]),
+        Thruster(xy=(0, -0.395), **vars(thruster_params), faults=[{'type': 'loss-of-efficiency', 't0': 70, 'efficiency': 0.25 if FAULT else 1.0}]) # 0.25
     ],
     nu=(0, 0, 0),  # 3DOF initial velocity [u, v, r]
     eta=(0, 0, 0),  # 3DOF initial position [n, e, psi]
@@ -94,17 +131,19 @@ print("nu (controls): ", nu)
 
 # Simulation arrays
 Nsim = int(Tsim // dt) 
-simX = np.zeros((Nsim+1, nx))
-simY = np.zeros((Nsim+1, nx))
-simX_solver = np.zeros((Nsim+1, nx))
-simU = np.zeros((Nsim, nu))
-simD = np.zeros((Nsim+1, 2)) # Diagnostic
+simX = np.zeros((1, nx))
+simY = np.zeros((1, nx))
+simX_solver = np.zeros((1, nx))
+simU = np.zeros((0, nu))
+simD = np.zeros((0, 2)) # Diagnostic
+simP = np.zeros((0, 1)) # Path progression
 
 # Initial conditions - 3DOF state: [n, e, psi, u, v, r]
 initial_eta_3dof = otter_3dof.get_eta_3dof()  # [n, e, psi]
 initial_nu_3dof = otter_3dof.get_nu_3dof()    # [u, v, r]
 simX[0, :] = np.concatenate([initial_eta_3dof, initial_nu_3dof, np.array([0, 0])])
 simY[0, :] = np.concatenate([initial_eta_3dof, initial_nu_3dof, np.array([0, 0])])
+
 simX_solver[0, :] = simX[0, :]
 
 print(f"Initial state: {simX[0, :]}")
@@ -143,14 +182,18 @@ term = False
 cum_reward = 0.0
 print("Start closed-loop simulation")
 
+
+
+
+
 def wrap_angle(a: float) -> float:
     return (a + np.pi) % (2*np.pi) - np.pi
 
-current_state_ekf = simX[i, :]
-while i < Nsim:
+current_state_ekf = simX[0, :]
+while np.linalg.norm(simX[i, 0:2] - path.waypoints[-1]) >= 5:
 
     # Check for numerical stability before solving
-    current_state = simX[i, :]
+    current_state = simY[i, :] if EKF else simX[i, :]
     
 
     # target_wpts = path.get_target_wpts_from(current_state_ekf[0], current_state_ekf[1], desired_speed*dt, N_horizon+2)
@@ -158,8 +201,8 @@ while i < Nsim:
 
 
     # Build and set parameter vector pdes for each stage
-    eff1 = diagnosis['delta'][0] # 1.0
-    eff2 = diagnosis['delta'][1] # 1.0
+    eff1 = diagnosis['delta'][0] if FAULT_DIAGNOSIS else 1.0
+    eff2 = diagnosis['delta'][1] if FAULT_DIAGNOSIS else 1.0
     for j in range(N_horizon):
         nd, ed, psid = target_wpts[j+1]
         psid = wrap_angle(psid)
@@ -182,10 +225,7 @@ while i < Nsim:
     except Exception:
         cost_val = np.nan
     
-    # Clamp control outputs to safe bounds
-    simU[i,:] = [otter_3dof.actuators[0].info['u_actual'][0], otter_3dof.actuators[1].info['u_actual'][0]] # control_output
-    
-    # Diagnostic output
+    simU = np.append(simU, [control_output], axis=0) # [otter_3dof.actuators[0].info['u_actual'][0], otter_3dof.actuators[1].info['u_actual'][0]] # control_output
     north, east, yaw = simX[i, 0], simX[i, 1], wrap_angle(simX[i, 2])
     u_vel, v_vel, r_vel = simX[i, 3], simX[i, 4], simX[i, 5]
     n1, n2 = simU[i, 0], simU[i, 1]
@@ -202,14 +242,18 @@ while i < Nsim:
     observation, reward, term, trunc, info, done = env.step(control_commands=control_output)
 
     # Navigation
-    observation, info = navigation(otter_3dof.eta.to_numpy(), otter_3dof.nu.to_numpy(), None, None, [], [], u_actual=np.array([actuator.info['u_actual'][0] for actuator in otter_3dof.actuators]), u_des=simU[i, :], efficiency=diagnosis['delta'])
+    observation, info = navigation(otter_3dof.eta.to_numpy(), otter_3dof.nu.to_numpy(), None, None, [], [], u_actual=np.array([actuator.info['u_actual'][0] for actuator in otter_3dof.actuators]), u_des=simU[i, :], efficiency=[eff1, eff2])
     eta_ekf, nu_ekf, u_actual_ekf = observation['eta'], observation['nu'], observation['u_actual']
     # print(observation['eta'], observation['nu'], observation['u_actual'])
 
+    eta = eta_ekf if EKF else otter_3dof.eta.to_numpy()
+    nu = nu_ekf if EKF else otter_3dof.nu.to_numpy()
+    u_actual = u_actual_ekf if EKF else [actuator.u_actual_prev[0] for actuator in otter_3dof.actuators]
+
     # Diagnosis
-    diagnosis, diagnosis_info = diagnosis_module(eta_ekf, nu_ekf, u_actual=[u_actual_ekf[0], u_actual_ekf[1]]) # (otter_3dof.eta.to_numpy(), otter_3dof.nu.to_numpy(), u_actual=[actuator.info['u_actual'][0] for actuator in otter_3dof.actuators])
-    simD[i,:] = diagnosis['delta']
-    print("Diagnosis: ", simD[i,:])
+    diagnosis, diagnosis_info = diagnosis_module(eta , nu, u_actual=u_actual) # (otter_3dof.eta.to_numpy(), otter_3dof.nu.to_numpy(), u_actual=[actuator.info['u_actual'][0] for actuator in otter_3dof.actuators])
+    simD = np.append(simD, [diagnosis['delta']], axis=0)
+    # print("Diagnosis: ", simD[i,:])
     
     # Render visualization (skip if unstable)
     try:
@@ -224,12 +268,13 @@ while i < Nsim:
     current_nu_3dof = otter_3dof.get_nu_3dof()
     current_thruster_speed = otter_3dof.get_thruster_actual_speeds()
     current_state_ekf = np.array([eta_ekf[0], eta_ekf[1], eta_ekf[5], nu_ekf[0], nu_ekf[1], nu_ekf[5], u_actual_ekf[0], u_actual_ekf[1]])
-    simX[i+1, :] = np.concatenate([current_eta_3dof, current_nu_3dof, current_thruster_speed])
-    simY[i+1, :] = current_state_ekf
-    print("Estimation error: ", simY[i+1]-simX[i+1])
+    simX = np.append(simX, [np.concatenate([current_eta_3dof, current_nu_3dof, current_thruster_speed])], axis=0)
+    simY = np.append(simY, [current_state_ekf], axis=0)
+    # print("Estimation error: ", simY[i+1]-simX[i+1])
     
     # Get solver prediction for comparison
-    simX_solver[i+1, :] = ocp_solver.get(1, "x")
+    simX_solver = np.append(simX_solver, [ocp_solver.get(1, "x")], axis=0)
+    simP = np.append(simP, [[path.progression(current_eta_3dof[0], current_eta_3dof[1])]], axis=0)
 
     # Warm start next iteration: shift predicted trajectory & controls
     for k in range(N_horizon):
@@ -253,11 +298,14 @@ while i < Nsim:
 env = None
 
 print(f"Simulation completed. Total reward: {cum_reward:.2f}")
+np.savez(filename, x=simX, u=simU, d=simD, p=simP, y=simY, ref=path.waypoints)
 
 # Plot results
 _, ax = plt.subplots()
-ax.plot(simU[:i, 0], label='Thruster 1 (Left)')
-ax.plot(simU[:i, 1], label='Thruster 2 (Right)')
+ax.plot(simU[:i, 0], '--', label='Thruster 1 (command)', c='red')
+ax.plot(simU[:i, 1], '--', label='Thruster 2 (command)', c='blue')
+ax.plot(simX[:i, 6], label='Thruster 1 (actual)', c='red')
+ax.plot(simX[:i, 7], label='Thruster 2 (actual)', c='blue')
 ax.set_title('3DOF Control Inputs')
 ax.set_xlabel('Time Steps')
 ax.set_ylabel('Propeller Speed (RPM)')
@@ -266,11 +314,36 @@ ax.grid(True)
 plt.show(block=False)
 
 _, ax = plt.subplots()
-ax.plot(simD[:i, 0], label='Thruster 1 (Left)')
-ax.plot(simD[:i, 1], label='Thruster 2 (Right)')
+ax.plot(simD[:i, 0], c='red', label='Estimated (Thruster 1)')
+ax.plot(simD[:i, 1], c='blue', label='Estimated (Thruster 2)')
+# Overlay true fault profiles (dashed):
+# T1: 1.0 before t=30s, 0.5 after; T2: 1.0 before t=70s, 0.25 after
+t1_idx = int(30.0 / dt)
+t2_idx = int(70.0 / dt)
+
+ax.hlines(1.0, xmin=0, xmax=min(t1_idx, i), colors='red', linestyles='--')
+if i > t1_idx:
+    ax.hlines(0.5, xmin=t1_idx, xmax=i, colors='red', linestyles='--')
+
+ax.hlines(1.0, xmin=0, xmax=min(t2_idx, i), colors='blue', linestyles='--')
+if i > t2_idx:
+    ax.hlines(0.25, xmin=t2_idx, xmax=i, colors='blue', linestyles='--')
+
+# Vertical markers spanning only the step change (from previous value to next)
+ax.vlines(t1_idx, ymin=0.5, ymax=1.0, colors='red', linestyles=':', linewidth=1.5, label='True (Thruster 1)')
+ax.vlines(t2_idx, ymin=0.25, ymax=1.0, colors='blue', linestyles=':', linewidth=1.5, label='True (Thruster 2)')
 ax.set_title('Fault Diagnosis')
 ax.set_xlabel('Time Steps')
 ax.set_ylabel('Efficiency [-]')
+ax.legend()
+ax.grid(True)
+plt.show(block=False)
+
+_, ax = plt.subplots()
+ax.plot(simP[:i, 0], label='Path Progression')
+ax.set_title('Path progression')
+ax.set_xlabel('Time Steps')
+ax.set_ylabel('Progression [-]')
 ax.legend()
 ax.grid(True)
 plt.show(block=False)
